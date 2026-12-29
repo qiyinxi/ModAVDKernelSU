@@ -1,0 +1,69 @@
+name: IBT test in Bochs
+
+on:
+  push:
+    branches: [test/1045-ibt-bochs]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  bochs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -yq grub-pc-bin grub-common xorriso mtools cpio
+      - name: Inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -I fetch_kernel_source.py --target a17-api37-6.12 --out kernel --skip-tarball
+          gh release download upstream-v3.3.2 -R ModAVD/ModAVDKernelSU -p ksuinit-x86_64 -O ksuinit
+          gh release download v1.0.0 -R ModAVD/ModAVDKernelSU -p 'a17-*.ko' -O old.ko
+          gh run download 52622163743 -R "$GITHUB_REPOSITORY" -D cand
+          cp cand/*/*.ko new.ko
+          sha256sum -c - <<EOF
+          4a5256b5207893dbc88be26fca0f53a41e7c19f029a636b791a049b65e24c764  ksuinit
+          5b2d2d3fe24ae8e197029721ed75fc74bea59db92e1e8e0555ae785b48cbb9e0  old.ko
+          e07f2d0af96a2b089babfe5d01a1c45d5abec9e05c3382bb3434b5b224b76ee3  new.ko
+          EOF
+          gcc -static -O2 -o init.real ibt/init.c
+      - name: Bochs with CET
+        run: |
+          set -euo pipefail
+          git clone -q --filter=blob:none https://github.com/bochs-emu/Bochs.git bochs-src
+          git -C bochs-src checkout -q 30cfd566ecc8deb33e56e801e32b444a7041b6d2
+          cd bochs-src/bochs
+          ./configure --prefix="$PWD/../../bochs" --enable-cpu-level=6 --enable-x86-64 --enable-vmx=2 --enable-avx --enable-evex \
+            --enable-protection-keys --enable-cet --enable-memtype --enable-long-phy-address --enable-all-optimizations \
+            --disable-docbook --with-nogui > configure.log 2>&1 || { tail -40 configure.log; exit 1; }
+          make -j"$(nproc)" > make.log 2>&1 || { tail -40 make.log; exit 1; }
+          make install > install.log 2>&1 || { tail -40 install.log; exit 1; }
+      - name: Boot
+        run: |
+          set -uo pipefail
+          b=$PWD/bochs
+          bash ibt/run.sh v1.0.0 old.ko kernel/kernel-ranchu ksuinit "$b" &
+          bash ibt/run.sh candidate new.ko kernel/kernel-ranchu ksuinit "$b" &
+          bash ibt/run.sh v1.0.0-ibt-off old.ko kernel/kernel-ranchu ksuinit "$b" ibt=off &
+          bash ibt/run.sh candidate-fineibt new.ko kernel/kernel-ranchu ksuinit "$b" cfi=fineibt &
+          wait
+          for r in v1.0.0 candidate v1.0.0-ibt-off candidate-fineibt; do
+            echo "=== $r"; cat "work/$r/result.txt"; tail -5 "work/$r/bochs.log"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ibt-bochs
+          path: |
+            work/*/serial.txt
+            work/*/result.txt
+            work/*/bochs.log
+            work/*/stdout.txt
+          retention-days: 14
